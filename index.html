@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Реальные спутники в реальном времени</title>
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: Arial, sans-serif; }
+        #info {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: #fff;
+            background: rgba(0,0,0,0.8);
+            padding: 12px 18px;
+            border-radius: 8px;
+            font-size: 13px;
+            z-index: 100;
+            border: 1px solid #333;
+            pointer-events: none;
+        }
+        #info span { color: #00ff88; }
+        #status { color: #ffaa00; margin-top: 8px; font-size: 12px; }
+        .legend { margin-top: 8px; font-size: 12px; color: #aaa; border-top: 1px solid #333; padding-top: 8px;}
+        .legend div { margin: 3px 0; }
+        .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+
+        /* Всплывающая подсказка */
+        #tooltip {
+            position: absolute;
+            background: rgba(0, 0, 0, 0.9);
+            color: #fff;
+            padding: 8px 12px;
+            border-radius: 6px;
+            font-size: 12px;
+            border: 1px solid #00ff88;
+            pointer-events: none;
+            display: none;
+            z-index: 1000;
+            white-space: nowrap;
+            box-shadow: 0 0 10px rgba(0,255,136,0.3);
+        }
+        #tooltip .name { color: #00ff88; font-weight: bold; }
+        #tooltip .type { color: #aaa; }
+    </style>
+</head>
+<body>
+    <div id="info">
+        <b>🌍 Реальные орбиты (TLE)</b><br>
+        <span>Мышью</span> — вращать, <span>колёсиком</span> — масштаб.<br>
+        <div id="status">Загрузка TLE данных...</div>
+        <div class="legend">
+            <div><span class="dot" style="background:#ff4444;"></span> МКС (ISS)</div>
+            <div><span class="dot" style="background:#44aaff;"></span> Starlink</div>
+            <div><span class="dot" style="background:#ffaa00;"></span> GPS</div>
+        </div>
+    </div>
+
+    <div id="tooltip">
+        <div class="name"></div>
+        <div class="type"></div>
+    </div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+
+    <script src="https://unpkg.com/satellite.js@5.0.0/dist/satellite.min.js"></script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // --- Сцена ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x000005);
+
+        // --- Камера ---
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000000);
+        camera.position.set(0, 8000, 25000);
+
+        // --- Рендерер ---
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // --- Управление ---
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.rotateSpeed = 0.5;
+        controls.minDistance = 7000;
+        controls.maxDistance = 100000;
+
+        // --- Свет ---
+        scene.add(new THREE.AmbientLight(0x404060, 1.5));
+        const sunLight = new THREE.DirectionalLight(0xffffff, 2);
+        sunLight.position.set(50000, 20000, 50000);
+        scene.add(sunLight);
+
+        // --- Земля (с реальной текстурой) ---
+        const earthRadius = 6371;
+        const earthGeometry = new THREE.SphereGeometry(earthRadius, 64, 64);
+
+        const textureLoader = new THREE.TextureLoader();
+        const earthTexture = textureLoader.load(
+            'https://cdn.jsdelivr.net/npm/three-globe/example/img/earth-blue-marble.jpg',
+            (texture) => {
+                texture.colorSpace = THREE.SRGBColorSpace;
+                texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+            }
+        );
+
+        const earthMaterial = new THREE.MeshStandardMaterial({
+            map: earthTexture,
+            roughness: 0.8,
+            metalness: 0.1
+        });
+
+        const earth = new THREE.Mesh(earthGeometry, earthMaterial);
+        scene.add(earth);
+
+        // Атмосфера
+        scene.add(new THREE.Mesh(new THREE.SphereGeometry(earthRadius * 1.02, 64, 64), new THREE.MeshBasicMaterial({ color: 0x4488ff, transparent: true, opacity: 0.1, side: THREE.BackSide })));
+
+        // --- Спутники ---
+        const satellites = []; // { mesh, satrec, type, name }
+        const statusDiv = document.getElementById('status');
+        const tooltip = document.getElementById('tooltip');
+        const tooltipName = tooltip.querySelector('.name');
+        const tooltipType = tooltip.querySelector('.type');
+
+        // Raycaster для определения наведения
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        let hoveredSat = null;
+
+        // Функция для создания объекта спутника (увеличенные размеры)
+        function createSatelliteObject(color, size) {
+            const geom = new THREE.SphereGeometry(size, 12, 12);
+            const mat = new THREE.MeshBasicMaterial({ color: color });
+            const mesh = new THREE.Mesh(geom, mat);
+            mesh.userData.isSatellite = true;
+            return mesh;
+        }
+
+        // Загрузка TLE с CelesTrak (без ограничений по количеству)
+        async function loadTLEs() {
+            try {
+                // 1. МКС
+                const issRes = await fetch('https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=tle');
+                if (!issRes.ok) throw new Error('ISS fetch failed');
+                const issText = await issRes.text();
+                const issLines = issText.trim().split('\n').filter(l => l.length > 0);
+                if (issLines.length >= 2) {
+                    const satrec = satellite.twoline2satrec(issLines[0], issLines[1]);
+                    const mesh = createSatelliteObject(0xff4444, 120);
+                    scene.add(mesh);
+                    satellites.push({ mesh, satrec, type: 'ISS', name: 'МКС (ISS)' });
+                }
+
+                // 2. Starlink (все доступные)
+                const starRes = await fetch('https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle');
+                if (starRes.ok) {
+                    const starText = await starRes.text();
+                    const lines = starText.trim().split('\n').filter(l => l.length > 0);
+                    for (let i = 0; i < lines.length; i += 3) {
+                        if (lines[i+1] && lines[i+2]) {
+                            try {
+                                const satrec = satellite.twoline2satrec(lines[i+1], lines[i+2]);
+                                const mesh = createSatelliteObject(0x44aaff, 50);
+                                scene.add(mesh);
+                                satellites.push({ mesh, satrec, type: 'Starlink', name: lines[i].trim() || 'Starlink' });
+                            } catch (e) { /* пропускаем битые TLE */ }
+                        }
+                    }
+                }
+
+                // 3. GPS (все доступные)
+                const gpsRes = await fetch('https://celestrak.org/NORAD/elements/gp.php?GROUP=gps-ops&FORMAT=tle');
+                if (gpsRes.ok) {
+                    const gpsText = await gpsRes.text();
+                    const lines = gpsText.trim().split('\n').filter(l => l.length > 0);
+                    for (let i = 0; i < lines.length; i += 3) {
+                        if (lines[i+1] && lines[i+2]) {
+                            try {
+                                const satrec = satellite.twoline2satrec(lines[i+1], lines[i+2]);
+                                const mesh = createSatelliteObject(0xffaa00, 90);
+                                scene.add(mesh);
+                                satellites.push({ mesh, satrec, type: 'GPS', name: lines[i].trim() || 'GPS' });
+                            } catch (e) { /* пропускаем */ }
+                        }
+                    }
+                }
+
+                statusDiv.textContent = `Загружено: ${satellites.length} спутников. Время реальное.`;
+                statusDiv.style.color = '#00ff88';
+
+            } catch (e) {
+                console.error(e);
+                statusDiv.textContent = 'Ошибка загрузки TLE. Проверьте интернет.';
+                statusDiv.style.color = '#ff4444';
+            }
+        }
+
+        // Обновление позиций
+        function updatePositions() {
+            const now = new Date();
+            const gmst = satellite.gstime(now);
+
+            satellites.forEach(sat => {
+                try {
+                    const posVel = satellite.propagate(sat.satrec, now);
+                    if (!posVel || !posVel.position) return;
+
+                    const geo = satellite.eciToGeodetic(posVel.position, gmst);
+                    const lat = satellite.degreesLat(geo.latitude) * Math.PI / 180;
+                    const lon = satellite.degreesLong(geo.longitude) * Math.PI / 180;
+                    const alt = geo.height;
+
+                    const r = earthRadius + alt;
+                    const x = r * Math.cos(lat) * Math.cos(lon);
+                    const y = r * Math.sin(lat);
+                    const z = r * Math.cos(lat) * Math.sin(lon);
+
+                    sat.mesh.position.set(x, y, z);
+                    // Сохраняем данные для подсказки
+                    sat.mesh.userData.satName = sat.name;
+                    sat.mesh.userData.satType = sat.type;
+                    sat.mesh.userData.alt = alt.toFixed(0);
+                } catch (e) {
+                    // Игнорируем ошибки устаревших TLE
+                }
+            });
+        }
+
+        // --- Обработка наведения мыши ---
+        window.addEventListener('mousemove', (event) => {
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+            raycaster.setFromCamera(mouse, camera);
+
+            // Собираем все меши спутников
+            const satMeshes = satellites.map(s => s.mesh);
+            const intersects = raycaster.intersectObjects(satMeshes);
+
+            if (intersects.length > 0) {
+                const hit = intersects[0].object;
+                if (hit.userData.isSatellite) {
+                    hoveredSat = hit;
+                    tooltip.style.display = 'block';
+                    tooltip.style.left = (event.clientX + 15) + 'px';
+                    tooltip.style.top = (event.clientY + 15) + 'px';
+                    tooltipName.textContent = hit.userData.satName || 'Спутник';
+                    tooltipType.textContent = `${hit.userData.satType || ''} • ${hit.userData.alt || '?'} км`;
+                }
+            } else {
+                hoveredSat = null;
+                tooltip.style.display = 'none';
+            }
+        });
+
+        // Запуск
+        loadTLEs().then(() => {
+            updatePositions();
+            setInterval(updatePositions, 1000);
+        });
+
+        // --- Анимация сцены (без вращения Земли) ---
+        function animate() {
+            requestAnimationFrame(animate);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+    </script>
+</body>
+</html>
